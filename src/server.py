@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import sys
+import re
 import base64
 import uuid
 import threading
@@ -19,6 +20,9 @@ _jobs_lock = threading.Lock()
 MAX_JOBS_IN_MEMORY = 3
 JOB_EXPIRY_MINUTES = 10
 
+# The form of the URIs the Gemini Files API returns for uploaded images.
+_FILES_API_URI = re.compile(r"https://generativelanguage\.googleapis\.com/v1(?:alpha|beta)?/files/[A-Za-z0-9_-]+")
+
 
 class JobStatus(str, Enum):
     QUEUED = "queued"
@@ -34,11 +38,26 @@ def _cleanup_old_jobs():
         for jid in expired:
             del _diagram_jobs[jid]
 
-        if len(_diagram_jobs) > MAX_JOBS_IN_MEMORY:
-            completed = [(jid, job.get("completed", datetime.min)) for jid, job in _diagram_jobs.items() if job.get("status") == JobStatus.COMPLETE]
-            completed.sort(key=lambda x: x[1])
-            for jid, _ in completed[:len(_diagram_jobs) - MAX_JOBS_IN_MEMORY]:
-                del _diagram_jobs[jid]
+        # The limit is per owner, so one caller's jobs never evict another's.
+        jobs_by_owner = {}
+        for jid, job in _diagram_jobs.items():
+            jobs_by_owner.setdefault(job.get("owner"), []).append((jid, job))
+
+        for jobs in jobs_by_owner.values():
+            if len(jobs) > MAX_JOBS_IN_MEMORY:
+                completed = [(jid, job.get("completed", datetime.min)) for jid, job in jobs if job.get("status") == JobStatus.COMPLETE]
+                completed.sort(key=lambda x: x[1])
+                for jid, _ in completed[:len(jobs) - MAX_JOBS_IN_MEMORY]:
+                    del _diagram_jobs[jid]
+
+
+def _get_job(job_id, owner):
+    """Return a copy of the job, or None if it doesn't exist or belongs to someone else."""
+    with _jobs_lock:
+        job = _diagram_jobs.get(job_id)
+        if job is None or job.get("owner") != owner:
+            return None
+        return dict(job)
 
 
 def _update_job(job_id, **updates):
@@ -137,11 +156,11 @@ def start_diagram_job(
 
         _cleanup_old_jobs()
         with _jobs_lock:
-            _diagram_jobs[job_id] = {"status": JobStatus.QUEUED, "created": datetime.now()}
+            _diagram_jobs[job_id] = {"status": JobStatus.QUEUED, "created": datetime.now(), "owner": context.user_id}
 
         threading.Thread(
             target=_generate_diagram_background,
-            args=(job_id, api_key, optimized_prompt, aspect_ratio, resolution, f"diagram_{diagram_type}", model),
+            args=(job_id, api_key, optimized_prompt, aspect_ratio, resolution, f"diagram_{dtype.value}", model),
             daemon=True
         ).start()
 
@@ -160,6 +179,9 @@ def edit_diagram(
     model: Annotated[Optional[str], "Model: pro (best quality, default), flash (faster iteration)"] = "pro",
 ) -> Annotated[str, "Job ID to poll with check_job_status"]:
     """Edit a previously generated diagram. Pass the file_uri from download_diagram. The file_uri references the image stored in Google's infrastructure so it survives server restarts. Starts async generation. Poll with check_job_status, then download_diagram."""
+    if not _FILES_API_URI.fullmatch(file_uri):
+        return "Error: file_uri must be the value returned by download_diagram"
+
     try:
         api_key = context.get_secret("GOOGLE_API_KEY")
         job_id = str(uuid.uuid4())
@@ -176,7 +198,7 @@ def edit_diagram(
 
         _cleanup_old_jobs()
         with _jobs_lock:
-            _diagram_jobs[job_id] = {"status": JobStatus.QUEUED, "created": datetime.now()}
+            _diagram_jobs[job_id] = {"status": JobStatus.QUEUED, "created": datetime.now(), "owner": context.user_id}
 
         threading.Thread(
             target=_generate_diagram_background,
@@ -197,10 +219,9 @@ def check_job_status(
     """Check diagram generation progress. Returns one of: 'Complete' (ready to download), 'Generating' (in progress), 'Queued', or 'Failed'."""
     _cleanup_old_jobs()
 
-    with _jobs_lock:
-        if job_id not in _diagram_jobs:
-            return "Job not found"
-        job = dict(_diagram_jobs[job_id])
+    job = _get_job(job_id, context.user_id)
+    if job is None:
+        return "Job not found"
 
     status = job["status"]
     elapsed = (datetime.now() - job["created"]).total_seconds()
@@ -223,10 +244,9 @@ def download_diagram(
     """Download a completed diagram as a base64-encoded PNG image. Returns a pipe-delimited string: IMAGE|<filename.png>|<width_px>|<height_px>|<file_uri>|<base64_encoded_png>. To save the image: split by '|', base64-decode the 6th field, write to a .png file. Keep the file_uri (5th field) to make edits later with edit_diagram."""
     _cleanup_old_jobs()
 
-    with _jobs_lock:
-        if job_id not in _diagram_jobs:
-            return "Job not found"
-        job = dict(_diagram_jobs[job_id])
+    job = _get_job(job_id, context.user_id)
+    if job is None:
+        return "Job not found"
 
     if job["status"] != JobStatus.COMPLETE:
         return f"Job not ready (status: {job['status']})"

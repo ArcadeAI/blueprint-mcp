@@ -1,4 +1,5 @@
 import base64
+import uuid
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -122,8 +123,11 @@ class GeminiImageGenerator:
     def _save_image(self, image_data: bytes, prefix: str) -> tuple[Path, int, int]:
         image = Image.open(BytesIO(image_data))
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"{prefix}_{timestamp}.png"
-        file_path = self.output_dir / filename
+        # The random suffix keeps images saved in the same second apart.
+        filename = f"{prefix}_{timestamp}_{uuid.uuid4().hex[:8]}.png"
+        file_path = (self.output_dir / filename).resolve()
+        if file_path.parent != self.output_dir.resolve():
+            raise ValueError("Image filename must stay in the output directory")
         image.save(file_path, "PNG")
         return file_path, image.width, image.height
     
